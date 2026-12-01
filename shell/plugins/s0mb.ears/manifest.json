@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "s0mb.ears",
+  "name": "Island ears",
+  "version": "0.1.0",
+  "author": "s0mb",
+  "description": "Live 'ears' beside the clock in the center island: recording timer / album art (left), dictation / equalizer / low battery (right), plus the AirPods bud worn in each ear (mini case when none). Setting side: left|right.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Ears.qml"
+  },
+  "barWidget": {
+    "displayName": "Island ears",
+    "description": "Recording, media, dictation and battery beside the clock",
+    "category": "Info",
+    "allowMultiple": true
+  }
+}

@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""airpods-volume-keeper: keep the PC's own volume for the AirPods across
+hand-offs with the iPhone, like a Mac does.
+
+When the AirPods come back from the iPhone, AVRCP absolute volume pushes the
+iPhone's level onto the PC's AirPods sink. While the PC owns the AirPods
+(state.json audioOwnerIsSelf, from librepods-handoff), its sink volume is
+remembered; when ownership returns to the PC it is put back.
+"""
+import json, os, re, subprocess, time
+
+STATE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "librepods", "state.json")
+SETTLE = 3.0      # PC must own this long before its volume counts as its own
+RESTORE_DELAY = 1.2
+
+def sink():
+    out = subprocess.run(["pactl", "list", "short", "sinks"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        f = line.split("\t")
+        if len(f) > 1 and f[1].startswith("bluez_output."):
+            return f[1]
+    return None
+
+def volume(name):
+    out = subprocess.run(["pactl", "get-sink-volume", name], capture_output=True, text=True).stdout
+    m = re.search(r"(\d+)%", out)
+    return int(m.group(1)) if m else None
+
+def owner_self():
+    try:
+        with open(STATE) as f:
+            d = json.load(f)
+        return bool(d.get("connected")) and d.get("audioOwnerIsSelf") is True, d.get("audioOwner") or ""
+    except Exception:
+        return False, ""
+
+saved = None
+self_since = None
+was_self = None
+last_remote = False
+while True:
+    is_self, owner = owner_self()
+    now = time.time()
+    s = sink()
+    if is_self:
+        if not was_self:
+            self_since = now
+            if last_remote and saved is not None and s:
+                time.sleep(RESTORE_DELAY)
+                cur = volume(s)
+                if cur is not None and cur != saved:
+                    subprocess.run(["pactl", "set-sink-volume", s, f"{saved}%"])
+                    print(f"restored PC volume {cur}% -> {saved}%", flush=True)
+                self_since = time.time()
+        elif s and now - self_since > SETTLE:
+            v = volume(s)
+            if v is not None:
+                saved = v
+        last_remote = False
+    elif owner:
+        last_remote = True
+    was_self = is_self
+    time.sleep(0.5)

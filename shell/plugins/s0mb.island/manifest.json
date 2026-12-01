@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "s0mb.island",
+  "name": "Dynamic Island (media)",
+  "version": "0.2.0",
+  "author": "s0mb",
+  "description": "Omarchy 4.5 port: the center island grows into a now-playing card on track changes (MPRIS). OSD, notifications and AirPods use the same island via s0mb.common.",
+  "kinds": [
+    "service"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml"
+  }
+}

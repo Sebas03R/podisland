@@ -1,0 +1,11 @@
+render3d/out/
+**/render3d/log-*
+*.btsnoop
+**/airpods/clips/
+**/airpods/renders/
+**/airpods/model/
+**/airpods/gen/
+**/phone/model/
+**/phone/gen/
+**/laptop/model/
+**/laptop/gen/

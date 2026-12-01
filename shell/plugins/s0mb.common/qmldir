@@ -1,0 +1,4 @@
+singleton IslandBus 1.0 IslandBus.qml
+IslandMorph 1.0 IslandMorph.qml
+NotchShape 1.0 NotchShape.qml
+NotchSkin 1.0 NotchSkin.qml

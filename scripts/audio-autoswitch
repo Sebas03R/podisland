@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# audio-autoswitch — keep the default audio output on whatever the user just
+# plugged in, and fall back to the speakers when it goes away.
+#
+# The internal right speaker is physically broken, so the speaker path has to go
+# through the `speakers_left_only` filter-chain sink. That sink is a virtual node,
+# which means WirePlumber's priority-based auto-switching cannot see the 3.5mm
+# jack behind it: the jack shares the same hardware node as the speakers. This
+# service watches PipeWire events and picks the sink explicitly instead.
+#
+# Preference when several outputs are connected at once: 3.5mm jack, then USB,
+# then Bluetooth. A device that has just appeared always wins, and a default the
+# user picked by hand is left alone for as long as that sink exists.
+#
+# Exception: while a Bluetooth headset (the AirPods) is connected it always
+# owns the output, and a BlueZ card left on profile "off" (connected but no
+# sink, seen with AirPods multipoint) is put back on A2DP.
+# While bt-audio-share has the AirPods parked (PC silent, iPhone free to play),
+# its silent "bt_standby" sink stands in for them as the Bluetooth output.
+
+set -uo pipefail
+
+SPEAKERS="speakers_left_only"
+ANALOG="alsa_output.pci-0000_00_1f.3.analog-stereo"
+ANALOG_CARD="alsa_card.pci-0000_00_1f.3"
+
+log() { printf 'audio-autoswitch: %s\n' "$*"; }
+
+sink_names() { pactl list short sinks 2>/dev/null | cut -f2 | grep -v '^$'; }
+
+# The jack port reads "not available" while nothing is plugged into it.
+jack_plugged() {
+  pactl list cards 2>/dev/null \
+    | sed -n "/Name: ${ANALOG_CARD}\$/,/^Card #/p" \
+    | grep 'analog-output-headphones:' \
+    | grep -qv 'not available'
+}
+
+# Headphone-ish sinks, best first.
+candidates() {
+  local sinks
+  sinks=$(sink_names)
+  if jack_plugged && grep -qxF "$ANALOG" <<<"$sinks"; then
+    printf '%s\n' "$ANALOG"
+  fi
+  grep -E '^alsa_output\.usb-' <<<"$sinks"
+  grep -E '^(bluez_output\.|bt_standby$)' <<<"$sinks"
+}
+
+prev_candidates=""
+
+# A BlueZ card that has just connected but sits on profile "off" gets A2DP
+# (AAC, else SBC). Only within the first seconds of the connection: later an
+# "off" profile means another device (the iPhone, multipoint) took the audio,
+# and forcing A2DP back would steal it from the phone.
+declare -A card_seen=()
+# cards already there when the service starts are not fresh connections
+for c in $(pactl list short cards 2>/dev/null | awk '/bluez_card/ {print $2}'); do card_seen[$c]=0; done
+fix_bt_profiles() {
+  local card prof now
+  now=$(date +%s)
+  local -A present=()
+  for card in $(pactl list short cards 2>/dev/null | awk '/bluez_card/ {print $2}'); do
+    present[$card]=1
+    [ -n "${card_seen[$card]:-}" ] || card_seen[$card]=$now
+    (( now - card_seen[$card] <= 15 )) || continue
+    prof=$(pactl list cards 2>/dev/null | awk -v c="$card" '$0 ~ "Name: "c"$" {f=1} f && /Active Profile:/ {print $3; exit}')
+    [ "$prof" = "off" ] || continue
+    pactl set-card-profile "$card" a2dp-sink 2>/dev/null \
+      || pactl set-card-profile "$card" a2dp-sink-sbc 2>/dev/null
+    log "$card profile off -> a2dp"
+  done
+  for card in "${!card_seen[@]}"; do [ -n "${present[$card]:-}" ] || unset "card_seen[$card]"; done
+}
+
+apply() {
+  local cands cur new wanted id bt
+  fix_bt_profiles
+  cands=$(candidates)
+  cur=$(pactl get-default-sink 2>/dev/null)
+
+  # Anything in the list that was not there last time is what the user just
+  # connected, so that is what they want to hear.
+  new=$(comm -13 <(sort <<<"$prev_candidates") <(sort <<<"$cands") \
+        | grep -v '^$' | head -n1)
+  prev_candidates="$cands"
+
+  bt=$(grep -E '^bluez_output\.' <<<"$cands" | head -n1)
+  [ -n "$bt" ] || bt=$(grep -xF bt_standby <<<"$cands")
+  if [ -n "$bt" ]; then
+    wanted="$bt"           # headset connected: it always wins
+  elif [ -n "$new" ]; then
+    wanted="$new"
+  elif [ -n "$cur" ] && sink_names | grep -qxF "$cur"; then
+    wanted="$cur"          # current output is still there — respect it
+  elif [ -n "$cands" ]; then
+    wanted=$(head -n1 <<<"$cands")
+  else
+    wanted="$SPEAKERS"
+  fi
+
+  [ -z "$wanted" ] && return
+  [ "$wanted" = "$cur" ] && return
+  pactl set-default-sink "$wanted" 2>/dev/null || return
+
+  # Drag everything already playing over, so the switch is audible right away.
+  # (not the filter-chain's own playback node: it must stay on the speakers)
+  while read -r id; do
+    [ -n "$id" ] && pactl move-sink-input "$id" "$wanted" 2>/dev/null
+  done < <(pactl list sink-inputs 2>/dev/null | awk '
+    /^Sink Input #/ { if (id != "" && !skip) print id; id = substr($3, 2); skip = 0 }
+    /node.name = ".*\.output"/ { skip = 1 }
+    END { if (id != "" && !skip) print id }')
+
+  log "default sink -> $wanted"
+}
+
+apply
+while read -r line; do
+  case "$line" in
+    *" on sink"*|*" on card"*|*" on server"*) ;;
+    *) continue ;;
+  esac
+  # Plugging a device in emits a burst of events; act once at the end of it.
+  while read -r -t 0.3 _; do :; done
+  apply
+done < <(pactl subscribe 2>/dev/null)

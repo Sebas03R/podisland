@@ -1,0 +1,14 @@
+[Unit]
+Description=LibrePods (mhijazi1 linux-parity fork, Mac-like AirPods handoff) + Omarchy island state export
+After=graphical-session.target pipewire-pulse.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Environment=RUST_LOG=info
+ExecStart=%h/.local/bin/librepods-handoff --no-tray --start-minimized
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

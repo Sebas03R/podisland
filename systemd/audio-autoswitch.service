@@ -1,0 +1,14 @@
+[Unit]
+Description=Automatic audio output switching (headphones over broken-speaker filter sink)
+After=pipewire.service pipewire-pulse.service wireplumber.service
+Wants=pipewire-pulse.service
+PartOf=pipewire.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/audio-autoswitch
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

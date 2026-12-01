@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "s0mb.islands",
+  "name": "Islands",
+  "version": "0.1.0",
+  "author": "s0mb",
+  "description": "Draws floating pill backdrops behind the bar's left, center and right sections (use with a clear bar background).",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Islands.qml"
+  },
+  "barWidget": {
+    "displayName": "Islands",
+    "description": "Floating pill backdrops behind the bar sections",
+    "category": "Layout",
+    "allowMultiple": true
+  }
+}

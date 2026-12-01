@@ -1,0 +1,553 @@
+diff --git i/linux-rust/src/bluetooth/le.rs w/linux-rust/src/bluetooth/le.rs
+index c72b02e..85ca778 100644
+--- i/linux-rust/src/bluetooth/le.rs
++++ w/linux-rust/src/bluetooth/le.rs
+@@ -286,6 +286,11 @@ pub async fn start_le_monitor(
+                     while let Some(ev) = events.next().await {
+                         match ev {
+                             bluer::DeviceEvent::PropertyChanged(prop) => {
++                                // s0mb: a closed case repeats identical adverts, which
++                                // only show up as RSSI updates: keep "nearby" fresh
++                                if matches!(prop, bluer::DeviceProperty::Rssi(_)) {
++                                    crate::state_export::le_seen();
++                                }
+                                 if let bluer::DeviceProperty::ManufacturerData(data) = prop {
+                                     if let Some(enc_key) = &matched_enc_key
+                                         && let Some(apple_data) = data.get(&76)
+@@ -362,6 +367,12 @@ pub async fn start_le_monitor(
+                                         let left_byte = decrypted[left_byte_index] as i32;
+                                         let right_byte = decrypted[right_byte_index] as i32;
+                                         let case_byte = decrypted[3] as i32;
++                                        crate::state_export::on_le(
++                                            apple_data,
++                                            left_byte as u8,
++                                            right_byte as u8,
++                                            case_byte as u8,
++                                        );
+ 
+                                         let (left_battery, left_charging) = if left_byte == 0xff {
+                                             (0, false)
+diff --git i/linux-rust/src/devices/airpods.rs w/linux-rust/src/devices/airpods.rs
+index 94a9b59..2a53d5b 100644
+--- i/linux-rust/src/devices/airpods.rs
++++ w/linux-rust/src/devices/airpods.rs
+@@ -145,6 +145,19 @@ impl AirPodsDevice {
+ 
+         let mut aacp_manager = AACPManager::new();
+         aacp_manager.connect(mac_address).await;
++        // s0mb: state.json + librepods-ctl for the Omarchy AirPods island
++        {
++            let alias = match adapter.device(mac_address) {
++                Ok(d) => d.alias().await.unwrap_or_default(),
++                Err(_) => String::new(),
++            };
++            crate::state_export::connected(
++                &mac_address.to_string(),
++                &local_mac,
++                &alias,
++                aacp_manager.clone(),
++            );
++        }
+         let mac = mac_address.to_string();
+         if setup_is_stale(&aacp_manager, &mac, generation).await {
+             return Ok(None);
+@@ -382,6 +395,7 @@ impl AirPodsDevice {
+             let ui_tx_clone = ui_tx_clone.clone();
+             let battery_exporter = battery_exporter.clone();
+             async move {
++                crate::state_export::on_event(&event);
+                 let event_clone = event.clone();
+                 match event {
+                     AACPEvent::EarDetection(old_status, new_status) => {
+diff --git i/linux-rust/src/handoff.rs w/linux-rust/src/handoff.rs
+index 8247e1b..517514f 100644
+--- i/linux-rust/src/handoff.rs
++++ w/linux-rust/src/handoff.rs
+@@ -30,6 +30,10 @@ pub(crate) use calls::local_inputs;
+ 
+ /// How long an ownership request may wait for its acknowledgement.
+ pub(crate) const ACK_TIMEOUT: Duration = Duration::from_secs(5);
++/// s0mb: how long a remote host may hold the AirPods it took from a playing
++/// Linux before that counts as a real switch (Linux pauses then). A shorter
++/// remote sound (notification, keyboard click) hands them back to Linux.
++pub(crate) const BLIP_WINDOW: Duration = Duration::from_secs(6);
+ /// How long after a release was sent an OwnsConnection=0 may still be taken
+ /// for its late acknowledgement once its ACK timed out (#62), inclusive.
+ /// Measured from the send, so the tick cadence does not move it. Twice
+@@ -488,6 +492,10 @@ pub(crate) struct Handoff {
+     undo_waiting: Option<u64>,
+     /// Taking the AirPods back after a remote call (#14).
+     take_back: take_back::TakeBack,
++    /// s0mb: Linux yielded while playing; a remote sound that ends within
++    /// `BLIP_WINDOW` (an iPhone notification) gives the AirPods back to
++    /// Linux instead of pausing it. (yield time, remote media seen since)
++    blip: Option<(Instant, bool)>,
+ }
+ 
+ impl Handoff {
+@@ -559,6 +567,7 @@ impl Handoff {
+             last_yield: 0,
+             undo_waiting: None,
+             take_back: take_back::TakeBack::default(),
++            blip: None,
+         }
+     }
+ 
+@@ -839,6 +848,24 @@ impl Handoff {
+                         self.hold_for_remote(out);
+                     }
+                 }
++                // s0mb: the remote sound that took the AirPods from a playing
++                // Linux ended quickly: take them back, keep Linux playing.
++                if let Some((at, seen)) = self.blip {
++                    use crate::bluetooth::aacp::AudioSourceType;
++                    if source.mac != self.local && source.r#type != AudioSourceType::None {
++                        self.blip = Some((at, true));
++                    } else if seen
++                        && source.r#type == AudioSourceType::None
++                        && now.saturating_duration_since(at) <= BLIP_WINDOW
++                        && self.was_playing == Some(true)
++                        && self.live()
++                        && self.pending.is_none()
++                    {
++                        self.blip = None;
++                        self.request(now, true, Cause::Playback, out);
++                        self.say("AUTO the remote sound that took the AirPods ended; requested Linux ownership back");
++                    }
++                }
+                 self.audio = Some(source);
+             }
+             Input::ConnectedDevices { old: _, new } => {
+diff --git i/linux-rust/src/handoff/ownership.rs w/linux-rust/src/handoff/ownership.rs
+index 05cb74d..198374e 100644
+--- i/linux-rust/src/handoff/ownership.rs
++++ w/linux-rust/src/handoff/ownership.rs
+@@ -76,6 +76,9 @@ impl Handoff {
+                 // was making: yield once and forget the take.
+                 None if self.requested_take => {
+                     self.take_back.yielded(now);
++                    // s0mb: give a short remote sound the chance to end first
++                    self.blip = (self.automatic && self.was_playing == Some(true))
++                        .then_some((now, false));
+                     self.yield_take(out);
+                     return;
+                 }
+@@ -143,10 +146,15 @@ impl Handoff {
+         self.stop_during_take = false;
+         self.play_during_release = None;
+         self.resume_deferred = false;
+-        if self.automatic {
++        // s0mb: within a blip window the pause and the route change wait
++        // (timers.rs pauses if the remote keeps the AirPods).
++        let blip = self.blip.is_some();
++        if self.automatic && !blip {
+             out.push(Command::PauseMedia);
+         }
+-        self.route_away(out);
++        if !blip {
++            self.route_away(out);
++        }
+         self.hold_for_remote(out);
+         self.notify_moved_to(out);
+         self.say(format!(
+diff --git i/linux-rust/src/handoff/timers.rs w/linux-rust/src/handoff/timers.rs
+index 4fb0ebd..3437ddf 100644
+--- i/linux-rust/src/handoff/timers.rs
++++ w/linux-rust/src/handoff/timers.rs
+@@ -4,6 +4,20 @@ use super::*;
+ 
+ impl Handoff {
+     pub(super) fn tick(&mut self, now: Instant, out: &mut Vec<Command>) {
++        // s0mb: the remote kept the AirPods past the blip window: a real
++        // switch, so do the yield's deferred pause and route change now.
++        if let Some((at, _)) = self.blip
++            && now.saturating_duration_since(at) > BLIP_WINDOW
++        {
++            self.blip = None;
++            if !self.requested_take {
++                if self.automatic {
++                    out.push(Command::PauseMedia);
++                }
++                self.route_away(out);
++                self.say("AUTO the remote host kept the AirPods; paused local playback");
++            }
++        }
+         if self.park == Park::Parked && self.park_until.is_some_and(|end| now >= end) {
+             self.park = Park::FallenBack;
+             self.say("PARK no ACK within the park timeout; new playback goes to the local output");
+diff --git i/linux-rust/src/main.rs w/linux-rust/src/main.rs
+index f99602f..5e62d8b 100644
+--- i/linux-rust/src/main.rs
++++ w/linux-rust/src/main.rs
+@@ -14,6 +14,7 @@ mod notifications;
+ mod pulse;
+ mod reconnect;
+ mod settings_file;
++mod state_export;
+ mod stream_monitor;
+ mod suspend;
+ mod switching;
+@@ -275,6 +276,8 @@ async fn async_main(
+     });
+ 
+     info!("Listening for new connections.");
++    // s0mb: librepods-ctl socket for the Omarchy AirPods island
++    state_export::spawn_control_server();
+ 
+     info!("Checking for connected devices...");
+     match find_connected_airpods(&adapter).await {
+@@ -429,6 +432,7 @@ async fn async_main(
+                 warn!("Failed to send DeviceConnected UI message: {:?}", e);
+             }
+             if airpods {
++                state_export::disconnected(&addr_str);
+                 reconnect::device_disconnected(&addr_str);
+                 if let Some(handle) = tray_handle.clone() {
+                     tokio::spawn(async move {
+diff --git i/linux-rust/src/state_export.rs w/linux-rust/src/state_export.rs
+new file mode 100644
+index 0000000..9df0abb
+--- /dev/null
++++ w/linux-rust/src/state_export.rs
+@@ -0,0 +1,341 @@
++//! Local addition (s0mb): export the AirPods state to
++//! `$XDG_RUNTIME_DIR/librepods/state.json` and accept the `librepods-ctl`
++//! commands on the `app_server` local socket, in the same shape the patched C++
++//! LibrePods used, so the Omarchy shell's AirPods island keeps working on top
++//! of this fork (which does the Mac-like handoff).
++//!
++//! Fed from devices/airpods.rs (every AACP event), main.rs (connect and
++//! disconnect) and bluetooth/le.rs (proximity adverts: lid, case, nearby).
++
++use crate::bluetooth::aacp::{
++    AACPEvent, AACPManager, AudioSourceType, BatteryComponent, BatteryInfo, BatteryStatus,
++    ControlCommandIdentifiers, EarDetectionStatus,
++};
++use log::{info, warn};
++use serde_json::json;
++use std::sync::Mutex;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++#[derive(Default, Clone, Copy)]
++struct Bat {
++    available: bool,
++    charging: bool,
++    level: i32,
++}
++
++#[derive(Default)]
++struct State {
++    mac: String,
++    local_mac: String,
++    name: String,
++    connected: bool,
++    left: Bat,
++    right: Bat,
++    case: Bat,
++    primary_left: bool,
++    left_in_ear: bool,
++    right_in_ear: bool,
++    lid: Option<bool>, // Some(true) = open
++    lid_counter: i32,
++    ble_seen_ms: i64,
++    both_in_case: bool,
++    one_in_case: bool,
++    noise_mode: i32,
++    conversational_awareness: bool,
++    adaptive_level: i32,
++    one_bud_anc: bool,
++    ear_behavior: i32,
++    audio_owner: String,
++    audio_owner_ms: i64,
++    ble_sig: String,
++    written_ms: i64,
++}
++
++static STATE: Mutex<Option<State>> = Mutex::new(None);
++static MANAGER: Mutex<Option<AACPManager>> = Mutex::new(None);
++
++fn now_ms() -> i64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map(|d| d.as_millis() as i64)
++        .unwrap_or(0)
++}
++
++fn with_state(f: impl FnOnce(&mut State) -> bool) {
++    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
++    let st = guard.get_or_insert_with(|| State {
++        primary_left: true,
++        noise_mode: -1,
++        adaptive_level: 50,
++        ..Default::default()
++    });
++    if f(st) {
++        write(st);
++    }
++}
++
++fn bat_json(b: &Bat) -> serde_json::Value {
++    json!({ "available": b.available, "charging": b.charging, "level": if b.available { b.level } else { -1 } })
++}
++
++fn write(st: &mut State) {
++    let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") else { return };
++    let dir = std::path::Path::new(&dir).join("librepods");
++    let _ = std::fs::create_dir_all(&dir);
++    let owner_self =
++        !st.audio_owner.is_empty() && st.audio_owner.eq_ignore_ascii_case(&st.local_mac);
++    let doc = json!({
++        "address": st.mac,
++        "name": st.name,
++        "model": 0,
++        "connected": st.connected,
++        "left": bat_json(&st.left),
++        "right": bat_json(&st.right),
++        "case": bat_json(&st.case),
++        "leftInEar": st.left_in_ear,
++        "rightInEar": st.right_in_ear,
++        "lid": match st.lid { Some(true) => "open", Some(false) => "closed", None => "unknown" },
++        "lidCounter": st.lid_counter,
++        "bleSeenMs": st.ble_seen_ms,
++        "bothInCase": st.both_in_case,
++        "oneInCase": st.one_in_case,
++        "noiseMode": st.noise_mode,
++        "conversationalAwareness": st.conversational_awareness,
++        "adaptiveLevel": st.adaptive_level,
++        "oneBudANC": st.one_bud_anc,
++        "earBehavior": st.ear_behavior,
++        "audioOwner": st.audio_owner,
++        "audioOwnerIsSelf": owner_self,
++        "audioOwnerMs": st.audio_owner_ms,
++        "ts": now_ms(),
++    });
++    let tmp = dir.join("state.json.tmp");
++    if std::fs::write(&tmp, format!("{doc}\n")).is_ok() {
++        let _ = std::fs::rename(&tmp, dir.join("state.json"));
++    }
++    st.written_ms = now_ms();
++}
++
++/// AirPods connected over AACP (control session set up).
++pub fn connected(mac: &str, local_mac: &str, name: &str, manager: AACPManager) {
++    *MANAGER.lock().unwrap_or_else(|e| e.into_inner()) = Some(manager);
++    with_state(|st| {
++        st.mac = mac.to_uppercase();
++        st.local_mac = local_mac.to_uppercase();
++        if !name.is_empty() {
++            st.name = name.to_string();
++        }
++        st.connected = true;
++        true
++    });
++}
++
++/// BlueZ reported the device disconnected.
++pub fn disconnected(mac: &str) {
++    with_state(|st| {
++        if !st.mac.is_empty() && !st.mac.eq_ignore_ascii_case(mac) {
++            return false;
++        }
++        st.connected = false;
++        st.left_in_ear = false;
++        st.right_in_ear = false;
++        st.audio_owner.clear();
++        true
++    });
++}
++
++fn bat_from(info: &BatteryInfo) -> Bat {
++    Bat {
++        available: info.status != BatteryStatus::Disconnected,
++        charging: info.status == BatteryStatus::Charging,
++        level: info.level as i32,
++    }
++}
++
++/// Every AACP event of the connected AirPods.
++pub fn on_event(event: &AACPEvent) {
++    with_state(|st| {
++        st.connected = true;
++        match event {
++            AACPEvent::BatteryInfo(list) => {
++                // the first component reported is the primary bud
++                if let Some(first) = list.first() {
++                    match first.component {
++                        BatteryComponent::Left => st.primary_left = true,
++                        BatteryComponent::Right => st.primary_left = false,
++                        _ => {}
++                    }
++                }
++                for b in list {
++                    match b.component {
++                        BatteryComponent::Left => st.left = bat_from(b),
++                        BatteryComponent::Right => st.right = bat_from(b),
++                        BatteryComponent::Case => st.case = bat_from(b),
++                        #[allow(unreachable_patterns)]
++                        _ => {}
++                    }
++                }
++                true
++            }
++            AACPEvent::EarDetection(_, new) => {
++                let primary = new.first().map(|s| *s == EarDetectionStatus::InEar).unwrap_or(false);
++                let secondary = new.get(1).map(|s| *s == EarDetectionStatus::InEar).unwrap_or(false);
++                if st.primary_left {
++                    st.left_in_ear = primary;
++                    st.right_in_ear = secondary;
++                } else {
++                    st.left_in_ear = secondary;
++                    st.right_in_ear = primary;
++                }
++                true
++            }
++            AACPEvent::ControlCommand(status) => {
++                let v = status.value.first().copied().unwrap_or(0) as i32;
++                match status.identifier {
++                    ControlCommandIdentifiers::ListeningMode => st.noise_mode = v - 1,
++                    ControlCommandIdentifiers::ConversationDetectConfig => {
++                        st.conversational_awareness = v == 1
++                    }
++                    ControlCommandIdentifiers::AutoAncStrength => st.adaptive_level = v,
++                    ControlCommandIdentifiers::OneBudAncMode => st.one_bud_anc = v == 1,
++                    _ => return false,
++                }
++                true
++            }
++            AACPEvent::AudioSource(src) => {
++                let owner = if src.r#type == AudioSourceType::None
++                    || src.mac == "00:00:00:00:00:00"
++                {
++                    String::new()
++                } else {
++                    src.mac.to_uppercase()
++                };
++                st.audio_owner = owner;
++                st.audio_owner_ms = now_ms();
++                true
++            }
++            _ => false,
++        }
++    });
++}
++
++/// A proximity advert (Apple manufacturer data, company id stripped) of our
++/// AirPods; `left`, `right`, `case` are the decrypted battery bytes.
++pub fn on_le(apple_data: &[u8], left: u8, right: u8, case: u8) {
++    if apple_data.len() < 11 || apple_data[0] != 0x07 {
++        return;
++    }
++    let status = apple_data[5];
++    let lid_byte = apple_data[8];
++    let this_in_case = status & 0x40 != 0;
++    let now = now_ms();
++    with_state(|st| {
++        st.ble_seen_ms = now;
++        st.both_in_case = status & 0x04 != 0;
++        st.one_in_case = status & 0x10 != 0;
++        if this_in_case {
++            st.lid = Some((lid_byte >> 3) & 0x01 == 0);
++            st.lid_counter = (lid_byte & 0x07) as i32;
++        }
++        // while connected, AACP is the battery source; adverts fill in otherwise
++        if !st.connected {
++            for (slot, raw) in [(&mut st.left, left), (&mut st.right, right), (&mut st.case, case)] {
++                if raw != 0xff {
++                    *slot = Bat { available: true, charging: raw & 0x80 != 0, level: (raw & 0x7f) as i32 };
++                }
++            }
++        }
++        let sig = format!(
++            "{:?}{}{}{}{}/{}/{}",
++            st.lid, st.lid_counter, st.both_in_case, st.one_in_case, left, right, case
++        );
++        // the heartbeat keeps "nearby" fresh without rewriting on every advert
++        if sig != st.ble_sig || now - st.written_ms > 10_000 {
++            st.ble_sig = sig;
++            true
++        } else {
++            false
++        }
++    });
++}
++
++/// Any other sign the advertiser is still around (an RSSI update).
++pub fn le_seen() {
++    let now = now_ms();
++    with_state(|st| {
++        st.ble_seen_ms = now;
++        now - st.written_ms > 10_000
++    });
++}
++
++async fn send(id: ControlCommandIdentifiers, value: u8) {
++    let manager = MANAGER.lock().unwrap_or_else(|e| e.into_inner()).clone();
++    match manager {
++        Some(m) => {
++            if let Err(e) = m.send_control_command(id, &[value]).await {
++                warn!("state_export: control command failed: {e}");
++            }
++        }
++        None => warn!("state_export: no AirPods session for the command"),
++    }
++}
++
++async fn handle(cmd: &str) {
++    info!("librepods-ctl: {cmd}");
++    match cmd {
++        "noise:off" => send(ControlCommandIdentifiers::ListeningMode, 1).await,
++        "noise:anc" => send(ControlCommandIdentifiers::ListeningMode, 2).await,
++        "noise:transparency" => send(ControlCommandIdentifiers::ListeningMode, 3).await,
++        "noise:adaptive" => send(ControlCommandIdentifiers::ListeningMode, 4).await,
++        "ca:on" => send(ControlCommandIdentifiers::ConversationDetectConfig, 1).await,
++        "ca:off" => send(ControlCommandIdentifiers::ConversationDetectConfig, 2).await,
++        "onebud:on" => send(ControlCommandIdentifiers::OneBudAncMode, 1).await,
++        "onebud:off" => send(ControlCommandIdentifiers::OneBudAncMode, 2).await,
++        _ => {
++            if let Some(n) = cmd.strip_prefix("adaptive:").and_then(|n| n.parse::<u8>().ok()) {
++                send(ControlCommandIdentifiers::AutoAncStrength, n.min(100)).await;
++            } else if let Some(n) = cmd.strip_prefix("ear:").and_then(|n| n.parse::<i32>().ok()) {
++                with_state(|st| {
++                    st.ear_behavior = n.clamp(0, 2);
++                    true
++                });
++            } else {
++                // own:0/1 and takeover belonged to the C++ build: the handoff
++                // core owns ownership here.
++                info!("librepods-ctl: ignored {cmd}");
++            }
++        }
++    }
++}
++
++/// Serve `librepods-ctl` (a QLocalSocket client of "app_server", i.e. the Unix
++/// socket /tmp/app_server): one plain-text command per connection.
++pub fn spawn_control_server() {
++    tokio::spawn(async move {
++        use tokio::io::AsyncReadExt;
++        let path = std::env::temp_dir().join("app_server");
++        let _ = std::fs::remove_file(&path);
++        let listener = match tokio::net::UnixListener::bind(&path) {
++            Ok(l) => l,
++            Err(e) => {
++                warn!("state_export: cannot listen on {}: {e}", path.display());
++                return;
++            }
++        };
++        loop {
++            let Ok((mut sock, _)) = listener.accept().await else { continue };
++            tokio::spawn(async move {
++                let mut buf = Vec::new();
++                let _ = tokio::time::timeout(
++                    std::time::Duration::from_secs(2),
++                    sock.read_to_end(&mut buf),
++                )
++                .await;
++                let cmd = String::from_utf8_lossy(&buf).trim().to_string();
++                if !cmd.is_empty() {
++                    handle(&cmd).await;
++                }
++            });
++        }
++    });
++}

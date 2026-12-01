@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "s0mb.airpods",
+  "name": "AirPods popup",
+  "version": "0.1.0",
+  "author": "s0mb",
+  "description": "iOS-style AirPods card (3D case + battery) dropping from the bar when the case opens or the AirPods connect. Reads LibrePods' state export.",
+  "kinds": [
+    "service"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml"
+  }
+}
